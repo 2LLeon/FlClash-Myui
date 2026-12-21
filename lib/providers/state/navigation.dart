@@ -6,7 +6,7 @@ NavigationItemsState navigationItemsState(Ref ref) {
     appSettingProvider.select((state) => state.openLogs),
   );
   final trafficStatistics = ref.watch(
-    appSettingProvider.select((state) => state.trafficStatistics),
+    trafficStatsStoreProvider.select((state) => state.value?.enable ?? false),
   );
   final isInit = ref.watch(initProvider);
   final hasProfiles = ref.watch(
