@@ -47,6 +47,7 @@ void main() {
       PageLabel.requests,
       PageLabel.logs,
       PageLabel.usage,
+      PageLabel.speedTest,
       PageLabel.tools,
     ]);
     expect(labelsFor(NavigationItemMode.desktop, capturing: true), [
@@ -56,6 +57,7 @@ void main() {
       PageLabel.profiles,
       PageLabel.logs,
       PageLabel.usage,
+      PageLabel.speedTest,
       PageLabel.tools,
     ]);
   });
@@ -82,6 +84,17 @@ void main() {
         labelsFor(mode, trafficStatistics: false).contains(PageLabel.usage),
         mode == NavigationItemMode.moreFull,
         reason: 'not recording, $mode',
+      );
+    }
+  });
+
+  test('speed test sits in the desktop sidebar and mobile tools list', () {
+    for (final mode in NavigationItemMode.values) {
+      expect(
+        labelsFor(mode).contains(PageLabel.speedTest),
+        mode == NavigationItemMode.desktop ||
+            mode == NavigationItemMode.moreFull,
+        reason: '$mode',
       );
     }
   });

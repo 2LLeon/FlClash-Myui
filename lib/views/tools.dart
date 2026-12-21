@@ -1,7 +1,6 @@
 import 'package:fl_clash/common/common.dart';
 import 'package:fl_clash/enum/enum.dart';
 import 'package:fl_clash/features/ip_quality/ip_lookup_view.dart';
-import 'package:fl_clash/features/speed_test/view.dart';
 import 'package:fl_clash/l10n/l10n.dart';
 import 'package:fl_clash/models/models.dart';
 import 'package:fl_clash/providers/providers.dart';
@@ -126,12 +125,6 @@ class _ToolViewState extends ConsumerState<ToolsView> {
                     leading: const GlyphIcon(AppGlyphs.location),
                     title: Text(context.appLocalizations.ipQuery),
                     widget: const IpLookupView(),
-                    forceFull: true,
-                  ),
-                  ListItem.open(
-                    leading: const GlyphIcon(AppGlyphs.speed),
-                    title: Text(context.appLocalizations.speedTest),
-                    widget: const SpeedTestView(),
                     forceFull: true,
                   ),
                 ],
