@@ -16,7 +16,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'add.dart';
 import 'boarding_pass.dart';
 import 'profile_icon.dart';
-import 'resources.dart';
 
 const _infoGap = 3.0;
 const _cardVerticalPadding = 13.0;

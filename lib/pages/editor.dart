@@ -423,12 +423,12 @@ class _EditorPageState extends ConsumerState<EditorPage>
                   PopupMenuItem(
                     glyph: AppGlyphs.undo,
                     label: appLocalizations.undo,
-                    onPressed: canUndo ? _undoController.undo : null,
+                    onPressed: _barState.canUndo ? _undoController.undo : null,
                   ),
                   PopupMenuItem(
                     glyph: AppGlyphs.redo,
                     label: appLocalizations.redo,
-                    onPressed: canRedo ? _undoController.redo : null,
+                    onPressed: _barState.canRedo ? _undoController.redo : null,
                   ),
                   PopupMenuItem(
                     glyph: AppGlyphs.textSize,
@@ -444,7 +444,7 @@ class _EditorPageState extends ConsumerState<EditorPage>
                               appLocalizations.extraLarge,
                           },
                           checked: size == fontSize,
-                          onPressed: () => container
+                          onPressed: () => ref
                               .read(appSettingProvider.notifier)
                               .update(
                                 (state) => state.copyWith(editorFontSize: size),
@@ -456,7 +456,7 @@ class _EditorPageState extends ConsumerState<EditorPage>
                     glyph: AppGlyphs.wrap,
                     label: appLocalizations.lineWrap,
                     checked: lineWrap,
-                    onPressed: () => container
+                    onPressed: () => ref
                         .read(appSettingProvider.notifier)
                         .update(
                           (state) => state.copyWith(editorLineWrap: !lineWrap),

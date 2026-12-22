@@ -294,11 +294,6 @@ class _FocusHandOffState extends State<_FocusHandOff> {
   );
 }
 
-Widget _fillLayout(Widget? current, List<Widget> previous) => Stack(
-  alignment: Alignment.center,
-  fit: StackFit.expand,
-  children: [...previous, ?current],
-);
 
 /// The top status's glyph and one number: an update's progress, or how many
 /// statuses there are beside others; the cards say the rest.

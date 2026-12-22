@@ -91,12 +91,12 @@ Future<ConfigCounts?> _loadCounts([int? profileId]) async {
     return saved;
   }
   final md5 = globalState.lastConfigMd5;
-  ConfigCounts? counts =
-      await compute(_countConfigFile, await appPath.configFilePath);
-  if (counts == null && profileId != null) {
-    final profilePath = await appPath.getProfilePath(profileId.toString());
-    counts = await compute(_countConfigFile, profilePath);
-  }
+  ConfigCounts? counts = profileId != null
+      ? await compute(
+          _countConfigFile,
+          await appPath.getProfilePath(profileId.toString()),
+        )
+      : null;
   if (md5 != null && counts != null) {
     _countsCache = (md5: md5, counts: counts);
   }
