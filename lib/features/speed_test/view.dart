@@ -50,6 +50,7 @@ class _SpeedTestViewState extends ConsumerState<SpeedTestView>
   int _upIndex = -1;
   late String _proxy = widget.initialProxy;
   String? _request;
+  Timer? _routeRefreshTimer;
   bool _loaded = false;
   bool _pendingInitialProbe = true;
   bool _probing = false;
@@ -255,6 +256,57 @@ class _SpeedTestViewState extends ConsumerState<SpeedTestView>
     if (id != null) await _client.cancel(id);
   }
 
+  void _resetMeasurements({bool clearProbe = true}) {
+    _state = null;
+    if (clearProbe) _probe = null;
+    _samples = const [];
+    _downIndex = -1;
+    _upIndex = -1;
+    _error = null;
+    _errorDetail = '';
+  }
+
+  bool _containsProxy(List<Group> groups, String name) {
+    for (final group in groups) {
+      if (group.name == name) return true;
+      for (final node in group.all) {
+        if (node.name == name) return true;
+      }
+    }
+    return false;
+  }
+
+  Future<void> _refresh({bool resetMissingProxy = false}) async {
+    if (_confirming || !_loaded || !mounted) return;
+    _routeRefreshTimer?.cancel();
+    final id = _request;
+    _request = null;
+    final clearProxy =
+        resetMissingProxy &&
+        _proxy.isNotEmpty &&
+        _proxy != 'DIRECT' &&
+        !_containsProxy(ref.read(groupsProvider), _proxy);
+    setState(() {
+      if (clearProxy) _proxy = '';
+      _testing = false;
+      _probing = false;
+      _resetMeasurements();
+    });
+    if (id != null) {
+      await _client.cancel(id);
+    }
+    if (!mounted) return;
+    await _detect();
+  }
+
+  void _scheduleRouteRefresh({bool resetMissingProxy = false}) {
+    _routeRefreshTimer?.cancel();
+    _routeRefreshTimer = Timer(const Duration(milliseconds: 250), () {
+      if (!mounted || !_loaded || !routeSettled || _confirming) return;
+      unawaited(_refresh(resetMissingProxy: resetMissingProxy));
+    });
+  }
+
   Future<void> _chooseOutbound() async {
     if (_testing || _confirming) return;
     final l = context.appLocalizations;
@@ -305,19 +357,20 @@ class _SpeedTestViewState extends ConsumerState<SpeedTestView>
     if (!mounted || value == null || value == _proxy) return;
     setState(() {
       _proxy = value;
-      _state = null;
-      _probe = null;
+      _resetMeasurements();
     });
     await _detect();
   }
 
   Future<void> _openSettings() async {
     if (_testing || _confirming) return;
+    var changed = false;
     Widget buildSettings(BuildContext _) => SpeedTestSettingsView(
       settings: _settings,
       proxy: _route(),
       onChanged: (settings) {
         if (!mounted) return;
+        changed = true;
         setState(() {
           _settings = settings;
         });
@@ -335,7 +388,12 @@ class _SpeedTestViewState extends ConsumerState<SpeedTestView>
         builder: (_) => NestedPagedSheet(builder: buildSettings),
       );
     }
-    if (mounted) await _detect();
+    if (!mounted) return;
+    if (changed) {
+      await _refresh();
+    } else {
+      await _detect();
+    }
   }
 
   Future<void> _openHistory() {
@@ -360,10 +418,7 @@ class _SpeedTestViewState extends ConsumerState<SpeedTestView>
     );
     setState(() {
       _settings = next;
-      _state = null;
-      _probe = null;
-      _error = null;
-      _errorDetail = '';
+      _resetMeasurements();
     });
     unawaited(ref.read(speedTestStoreProvider.notifier).settings(next));
     await _detect();
@@ -377,6 +432,7 @@ class _SpeedTestViewState extends ConsumerState<SpeedTestView>
 
   @override
   void dispose() {
+    _routeRefreshTimer?.cancel();
     unawaited(_updates.cancel());
     final id = _request;
     if (id != null) unawaited(_client.cancel(id));
@@ -740,19 +796,49 @@ class _SpeedTestViewState extends ConsumerState<SpeedTestView>
     final l = context.appLocalizations;
     final running = ref.watch(isStartProvider);
     ref.listen(isStartProvider, (_, _) {
-      if (_testing) {
-        unawaited(
-          _stop().then((_) {
-            if (mounted) unawaited(_detect());
-          }),
-        );
-      } else if (_loaded && routeSettled) {
-        unawaited(_detect());
+      if (_loaded && routeSettled) {
+        unawaited(_refresh());
+      }
+    });
+    ref.listen(currentProfileIdProvider, (previous, next) {
+      if (previous != next) {
+        _scheduleRouteRefresh(resetMissingProxy: true);
+      }
+    });
+    ref.listen(
+      groupsProvider.select(
+        (groups) => groups.map((g) => '${g.name}=${g.now}').join('\n'),
+      ),
+      (previous, next) {
+        if (previous == next) return;
+        final groups = ref.read(groupsProvider);
+        if (_proxy.isNotEmpty &&
+            _proxy != 'DIRECT' &&
+            !_containsProxy(groups, _proxy)) {
+          _scheduleRouteRefresh(resetMissingProxy: true);
+        } else if (_proxy.isEmpty || groups.any((g) => g.name == _proxy)) {
+          _scheduleRouteRefresh();
+        }
+      },
+    );
+    ref.listen(patchClashConfigProvider.select((state) => state.mode), (
+      previous,
+      next,
+    ) {
+      if (previous != next && _proxy.isEmpty) {
+        _scheduleRouteRefresh();
       }
     });
     return Scaffold(
       title: l.speedTest,
       iconActions: [
+        IconButtonData(
+          glyph: AppGlyphs.sync,
+          tooltip: l.reset,
+          onPressed: _confirming || !_loaded
+              ? null
+              : () => unawaited(_refresh()),
+        ),
         IconButtonData(
           glyph: AppGlyphs.clock,
           tooltip: l.speedTestHistory,
