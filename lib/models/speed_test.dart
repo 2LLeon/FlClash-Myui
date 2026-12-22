@@ -116,6 +116,7 @@ class SpeedTestState {
   final int rpm;
   final int bytes;
   final String error;
+  final String errorDetail;
   const SpeedTestState({
     this.id = '',
     this.provider = 'apple',
@@ -138,6 +139,7 @@ class SpeedTestState {
     this.rpm = 0,
     this.bytes = 0,
     this.error = '',
+    this.errorDetail = '',
   });
   factory SpeedTestState.fromJson(Map<String, Object?> json) => SpeedTestState(
     id: json['id'] as String? ?? '',
@@ -168,6 +170,7 @@ class SpeedTestState {
     rpm: (json['rpm'] as num?)?.toInt() ?? 0,
     bytes: (json['bytes'] as num?)?.toInt() ?? 0,
     error: json['error'] as String? ?? '',
+    errorDetail: json['error-detail'] as String? ?? '',
   );
   Map<String, Object?> toJson() => {
     'id': id,
@@ -191,6 +194,7 @@ class SpeedTestState {
     'rpm': rpm,
     'bytes': bytes,
     'error': error,
+    'error-detail': errorDetail,
   };
   bool get isFinished => phase == SpeedTestPhase.done || error.isNotEmpty;
   bool get completed => phase == SpeedTestPhase.done && error.isEmpty;

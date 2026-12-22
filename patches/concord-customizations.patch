@@ -593,10 +593,10 @@ index f4d0ec1a..ea1a0427 100644
  }
 diff --git a/crates/engine/src/probe/speed_test.rs b/crates/engine/src/probe/speed_test.rs
 new file mode 100644
-index 00000000..7fb3721d
+index 00000000..1c727a59
 --- /dev/null
 +++ b/crates/engine/src/probe/speed_test.rs
-@@ -0,0 +1,784 @@
+@@ -0,0 +1,894 @@
 +use std::collections::HashMap;
 +use std::convert::Infallible;
 +use std::io;
@@ -606,7 +606,7 @@ index 00000000..7fb3721d
 +
 +use bytes::{Buf, Bytes};
 +use concord_common::{Address, BoxStream, sync::lock};
-+use concord_tls::{TlsConnector, TlsOptions};
++use concord_tls::{ClientFingerprint, TlsConnector, TlsOptions};
 +use futures_util::{StreamExt, stream::FuturesUnordered};
 +use http::{Method, Request, StatusCode, header};
 +use http_body_util::{BodyExt, Empty, StreamBody, combinators::BoxBody};
@@ -666,6 +666,18 @@ index 00000000..7fb3721d
 +
 +fn io_error(error: impl std::fmt::Display) -> io::Error {
 +    io::Error::other(error.to_string())
++}
++
++fn context_error(stage: &str, error: io::Error) -> io::Error {
++    io::Error::new(error.kind(), format!("{stage}: {error}"))
++}
++
++fn truncate_detail(text: &str, max_chars: usize) -> String {
++    text.chars().take(max_chars).collect()
++}
++
++fn is_redirect(status: StatusCode) -> bool {
++    matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308)
 +}
 +
 +fn path_and_query(url: &Url) -> String {
@@ -742,13 +754,24 @@ index 00000000..7fb3721d
 +            (Sender::H3(requests, endpoint, connection), chains)
 +        } else {
 +            let dialed = env.dial(&address, pin).await?;
++            let alpn = vec![if protocol == "h2" { "h2" } else { "http/1.1" }.to_owned()];
 +            let tls = TlsConnector::new(
 +                TlsOptions {
-+                    alpn: vec![if protocol == "h2" { "h2" } else { "http/1.1" }.to_owned()],
++                    alpn: alpn.clone(),
++                    client_fingerprint: Some(ClientFingerprint::Chrome),
 +                    ..TlsOptions::default()
 +                },
 +                env.trust(),
 +            )
++            .or_else(|_| {
++                TlsConnector::new(
++                    TlsOptions {
++                        alpn,
++                        ..TlsOptions::default()
++                    },
++                    env.trust(),
++                )
++            })
 +            .map_err(io_error)?;
 +            let stream = tls.connect(dialed.stream, host).await?;
 +            let io: BoxStream = Box::new(stream);
@@ -799,11 +822,15 @@ index 00000000..7fb3721d
 +                Method::POST
 +            })
 +            .header(header::USER_AGENT, super::BROWSER_USER_AGENT)
-+            .header(
++            .header(header::ACCEPT, "*/*")
++            .header(header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
++            .header(header::ACCEPT_ENCODING, "identity");
++        if matches!(self.sender, Sender::H1(_)) {
++            builder = builder.header(
 +                header::HOST,
 +                &url[Position::BeforeHost..Position::AfterPort],
-+            )
-+            .header(header::ACCEPT_ENCODING, "identity");
++            );
++        }
 +        if !payload.is_empty() {
 +            builder = builder
 +                .header(header::CONTENT_TYPE, "application/octet-stream")
@@ -881,6 +908,52 @@ index 00000000..7fb3721d
 +        }
 +        Ok((latency, data))
 +    }
++
++    async fn fetch_raw(
++        &mut self,
++        endpoint: &str,
++        max_body: usize,
++    ) -> io::Result<(StatusCode, http::HeaderMap, Vec<u8>)> {
++        let url = self.base.join(endpoint).map_err(io_error)?;
++        let target = &url[Position::BeforePath..Position::AfterQuery];
++        let request = Request::builder()
++            .uri(target)
++            .method(Method::GET)
++            .header(header::USER_AGENT, super::BROWSER_USER_AGENT)
++            .header(header::ACCEPT, "*/*")
++            .header(header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
++            .header(header::ACCEPT_ENCODING, "identity")
++            .header(
++                header::HOST,
++                &url[Position::BeforeHost..Position::AfterPort],
++            )
++            .body(Empty::<Bytes>::new().boxed())
++            .map_err(io_error)?;
++        let response = match &mut self.sender {
++            Sender::H1(sender) => sender.send_request(request).await,
++            Sender::H2(sender) => sender.send_request(request).await,
++            Sender::H3(..) => return Err(io_error("unsupported protocol for fetch_raw")),
++        }
++        .map_err(io_error)?;
++        let status = response.status();
++        let headers = response.headers().clone();
++        if is_redirect(status) {
++            return Ok((status, headers, Vec::new()));
++        }
++        if !status.is_success() {
++            return Err(io_error(format!("HTTP {status}")));
++        }
++        let mut data = Vec::new();
++        let mut bytes = 0usize;
++        let counter = AtomicU64::new(0);
++        let mut body = response.into_body();
++        while let Some(frame) = body.frame().await {
++            if let Ok(chunk) = frame.map_err(io_error)?.into_data() {
++                capture_bytes(&chunk, &mut bytes, &mut data, max_body, true, &counter, false)?;
++            }
++        }
++        Ok((status, headers, data))
++    }
 +}
 +
 +fn response_latency(
@@ -949,7 +1022,7 @@ index 00000000..7fb3721d
 +    protocol: &str,
 +) -> io::Result<(Session, f64)> {
 +    let path = path_and_query(&target_url);
-+    timeout(Duration::from_secs(6), async {
++    timeout(Duration::from_secs(8), async {
 +        let mut session = Session::connect(env, target_url, proxy, protocol).await?;
 +        let (latency, _) = session
 +            .transfer(&path, &Bytes::new(), 512 * 1024, false, &Arc::new(AtomicU64::new(0)))
@@ -961,25 +1034,34 @@ index 00000000..7fb3721d
 +
 +impl Prober {
 +    async fn fetch_text(&self, url_str: &str, proxy: &str, max_bytes: usize) -> io::Result<String> {
-+        let url = Url::parse(url_str).map_err(io_error)?;
-+        let path = path_and_query(&url);
-+        let mut session = timeout(
-+            Duration::from_secs(8),
-+            Session::connect(&*self.env, url, proxy, "h1"),
-+        )
-+        .await??;
-+        let (_, body) = timeout(
-+            Duration::from_secs(8),
-+            session.transfer(
-+                &path,
-+                &Bytes::new(),
-+                max_bytes,
-+                true,
-+                &Arc::new(AtomicU64::new(0)),
-+            ),
-+        )
-+        .await??;
-+        String::from_utf8(body).map_err(io_error)
++        let mut url = Url::parse(url_str).map_err(io_error)?;
++        for hop in 0..=3 {
++            let path = path_and_query(&url);
++            let mut session = timeout(
++                Duration::from_secs(10),
++                Session::connect(&*self.env, url.clone(), proxy, "h1"),
++            )
++            .await??;
++            let (status, headers, body) = timeout(
++                Duration::from_secs(10),
++                session.fetch_raw(&path, max_bytes),
++            )
++            .await??;
++            if is_redirect(status) {
++                if hop == 3 {
++                    return Err(io_error("too many redirects"));
++                }
++                let location = headers
++                    .get(header::LOCATION)
++                    .and_then(|v| v.to_str().ok())
++                    .filter(|s| !s.is_empty())
++                    .ok_or_else(|| io_error(format!("HTTP {status} without Location")))?;
++                url = url.join(location).map_err(io_error)?;
++                continue;
++            }
++            return String::from_utf8(body).map_err(io_error);
++        }
++        Err(io_error("too many redirects"))
 +    }
 +
 +    async fn prepare_apple(&self, proxy: &str) -> io::Result<SpeedTarget> {
@@ -1049,11 +1131,14 @@ index 00000000..7fb3721d
 +        let server = if server_url(&params["server"]).is_some() {
 +            params["server"].clone()
 +        } else {
-+            self.speed_servers(proxy, "")
-+                .await?
++            let (servers, last_error) = self.speed_servers_inner(proxy, "").await?;
++            servers
 +                .into_iter()
 +                .find(|row| row["latency"].as_f64().is_some_and(|ms| ms > 0.0))
-+                .ok_or_else(|| io_error("no reachable Speedtest server"))?
++                .ok_or_else(|| match last_error {
++                    Some(detail) => io_error(format!("no reachable Speedtest server ({detail})")),
++                    None => io_error("no reachable Speedtest server"),
++                })?
 +        };
 +        let base = server_url(&server).ok_or_else(|| io_error("invalid speed test server"))?;
 +        Ok(SpeedTarget {
@@ -1072,28 +1157,22 @@ index 00000000..7fb3721d
 +    }
 +
 +    pub async fn speed_servers(&self, proxy: &str, search: &str) -> io::Result<Vec<Value>> {
++        self.speed_servers_inner(proxy, search)
++            .await
++            .map(|(rows, _)| rows)
++    }
++
++    async fn speed_servers_inner(
++        &self,
++        proxy: &str,
++        search: &str,
++    ) -> io::Result<(Vec<Value>, Option<String>)> {
 +        let mut url = Url::parse(DIRECTORY).expect("fixed Speedtest directory URL");
 +        if !search.trim().is_empty() {
 +            url.query_pairs_mut().append_pair("search", search.trim());
 +        }
-+        let path = path_and_query(&url);
-+        let mut session = timeout(
-+            Duration::from_secs(8),
-+            Session::connect(&*self.env, url, proxy, "h1"),
-+        )
-+        .await??;
-+        let (_, body) = timeout(
-+            Duration::from_secs(8),
-+            session.transfer(
-+                &path,
-+                &Bytes::new(),
-+                256 * 1024,
-+                true,
-+                &Arc::new(AtomicU64::new(0)),
-+            ),
-+        )
-+        .await??;
-+        let rows: Vec<Value> = serde_json::from_slice(&body)?;
++        let text = self.fetch_text(url.as_str(), proxy, 256 * 1024).await?;
++        let rows: Vec<Value> = serde_json::from_str(&text).map_err(io_error)?;
 +        let mut probes = FuturesUnordered::new();
 +        for row in rows.into_iter().take(10) {
 +            if let Some(base) = server_url(&row) {
@@ -1102,16 +1181,21 @@ index 00000000..7fb3721d
 +                    let target = base
 +                        .join("/latency.txt")
 +                        .unwrap_or_else(|_| base.clone());
-+                    let latency = latency_probe(&*self.env, target, proxy, "h1")
-+                        .await
-+                        .map_or(0.0, |(_, latency)| latency);
++                    let (latency, err) = match latency_probe(&*self.env, target, proxy, "h1").await {
++                        Ok((_, latency)) => (latency, None),
++                        Err(error) => (0.0, Some(error.to_string())),
++                    };
 +                    row["latency"] = json!(latency);
-+                    row
++                    (row, err)
 +                });
 +            }
 +        }
 +        let mut result = Vec::new();
-+        while let Some(row) = probes.next().await {
++        let mut last_error = None;
++        while let Some((row, err)) = probes.next().await {
++            if err.is_some() {
++                last_error = err;
++            }
 +            result.push(row);
 +        }
 +        result.sort_by(|a, b| {
@@ -1123,7 +1207,7 @@ index 00000000..7fb3721d
 +            };
 +            rank(a).total_cmp(&rank(b))
 +        });
-+        Ok(result)
++        Ok((result, last_error))
 +    }
 +
 +    pub async fn run_speed_test(
@@ -1134,21 +1218,27 @@ index 00000000..7fb3721d
 +        probe_only: bool,
 +    ) {
 +        let run = self.speed_test_inner(&params, &state, probe_only);
-+        let error = tokio::select! {
++        let (error, detail) = tokio::select! {
 +            biased;
-+            _ = cancel.cancelled() => "cancelled",
++            _ = cancel.cancelled() => ("cancelled", String::new()),
 +            result = timeout(Duration::from_secs(125), run) => match result {
-+                Ok(Ok(())) => "",
++                Ok(Ok(())) => ("", String::new()),
 +                Ok(Err(error)) => {
-+                    tracing::debug!("speed test failed: {error}");
-+                    if error.kind() == io::ErrorKind::TimedOut { "timeout" } else { "unavailable" }
++                    tracing::warn!("speed test failed: {error}");
++                    let code = if error.kind() == io::ErrorKind::TimedOut {
++                        "timeout"
++                    } else {
++                        "unavailable"
++                    };
++                    (code, truncate_detail(&error.to_string(), 240))
 +                }
-+                Err(_) => "timeout",
++                Err(_) => ("timeout", "speed test exceeded 125s limit".to_owned()),
 +            }
 +        };
 +        let mut state = lock(&state);
 +        state["phase"] = json!("done");
 +        state["error"] = json!(error);
++        state["error-detail"] = json!(detail);
 +    }
 +
 +    async fn speed_test_inner(
@@ -1161,6 +1251,9 @@ index 00000000..7fb3721d
 +        if !proxy.is_empty() && !self.env.knows(proxy) {
 +            return Err(io_error("unknown outbound"));
 +        }
++        if proxy.is_empty() {
++            self.env.resumed().await;
++        }
 +        let (provider, streams, duration, requested) = {
 +            let state = lock(state);
 +            (
@@ -1171,17 +1264,34 @@ index 00000000..7fb3721d
 +            )
 +        };
 +        let target = match provider.as_str() {
-+            "cloudflare" => self.prepare_cloudflare(proxy).await?,
-+            "speedtest" => self.prepare_ookla(params, proxy).await?,
-+            _ => self.prepare_apple(proxy).await?,
++            "cloudflare" => self
++                .prepare_cloudflare(proxy)
++                .await
++                .map_err(|e| context_error("cloudflare", e))?,
++            "speedtest" => self
++                .prepare_ookla(params, proxy)
++                .await
++                .map_err(|e| context_error("speedtest", e))?,
++            _ => self
++                .prepare_apple(proxy)
++                .await
++                .map_err(|e| context_error("apple", e))?,
 +        };
 +        let mut protocol = requested.as_str();
 +        let (mut session, first) = loop {
 +            match latency_probe(&*self.env, target.latency_url.clone(), proxy, protocol).await {
 +                Ok(result) => break result,
-+                Err(_) if protocol == "h3" => protocol = "h2",
-+                Err(_) if protocol == "h2" => protocol = "h1",
-+                Err(error) => return Err(error),
++                Err(error) if protocol == "h3" => {
++                    tracing::warn!("speed test h3 latency probe failed, falling back to h2: {error}");
++                    protocol = "h2";
++                }
++                Err(error) if protocol == "h2" => {
++                    tracing::warn!("speed test h2 latency probe failed, falling back to h1: {error}");
++                    protocol = "h1";
++                }
++                Err(error) => {
++                    return Err(context_error(&format!("latency({protocol})"), error));
++                }
 +            }
 +        };
 +        let rule_url = &target.download_url;

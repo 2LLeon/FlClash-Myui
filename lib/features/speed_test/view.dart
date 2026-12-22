@@ -56,6 +56,7 @@ class _SpeedTestViewState extends ConsumerState<SpeedTestView>
   bool _testing = false;
   bool _confirming = false;
   String? _error;
+  String _errorDetail = '';
 
   @override
   void initState() {
@@ -87,12 +88,13 @@ class _SpeedTestViewState extends ConsumerState<SpeedTestView>
         _loaded = true;
       });
       await _detect();
-    } catch (_) {
+    } catch (error) {
       if (!mounted) return;
       setState(() {
         _loaded = true;
         _pendingInitialProbe = false;
         _error = 'unavailable';
+        _errorDetail = '$error';
       });
     }
   }
@@ -112,6 +114,7 @@ class _SpeedTestViewState extends ConsumerState<SpeedTestView>
       _pendingInitialProbe = false;
       _probing = true;
       _error = null;
+      _errorDetail = '';
     });
     try {
       final result = await _client.probe(_settings, _route(), id);
@@ -122,12 +125,16 @@ class _SpeedTestViewState extends ConsumerState<SpeedTestView>
         _error = result.error.isEmpty || result.error == 'cancelled'
             ? null
             : result.error;
+        _errorDetail = result.error.isEmpty || result.error == 'cancelled'
+            ? ''
+            : result.errorDetail;
       });
-    } catch (_) {
+    } catch (error) {
       if (!mounted || _request != id) return;
       setState(() {
         _probing = false;
         _error = 'unavailable';
+        _errorDetail = '$error';
       });
     }
   }
@@ -191,6 +198,7 @@ class _SpeedTestViewState extends ConsumerState<SpeedTestView>
       _testing = true;
       _probing = false;
       _error = null;
+      _errorDetail = '';
       _state = SpeedTestState(id: id, direct: proxy == 'DIRECT');
       _samples = List.filled(60, const Traffic());
       _downIndex = -1;
@@ -206,6 +214,9 @@ class _SpeedTestViewState extends ConsumerState<SpeedTestView>
         _error = result.error.isEmpty || result.error == 'cancelled'
             ? null
             : result.error;
+        _errorDetail = result.error.isEmpty || result.error == 'cancelled'
+            ? ''
+            : result.errorDetail;
       });
       if (result.completed) {
         try {
@@ -222,12 +233,13 @@ class _SpeedTestViewState extends ConsumerState<SpeedTestView>
           commonPrint.log('Save speed test record: $error');
         }
       }
-    } catch (_) {
+    } catch (error) {
       if (!mounted || _request != id) return;
       setState(() {
         _testing = false;
         _state = null;
         _error = 'unavailable';
+        _errorDetail = '$error';
       });
     }
   }
@@ -351,6 +363,7 @@ class _SpeedTestViewState extends ConsumerState<SpeedTestView>
       _state = null;
       _probe = null;
       _error = null;
+      _errorDetail = '';
     });
     unawaited(ref.read(speedTestStoreProvider.notifier).settings(next));
     await _detect();
@@ -621,10 +634,13 @@ class _SpeedTestViewState extends ConsumerState<SpeedTestView>
             actual.colo,
           ].where((s) => s.isNotEmpty).join(' \u00b7 ');
     final chains = info?.outbound?.chains ?? const <String>[];
-    final isDirect = info == null
+    final hasRoute =
+        info != null &&
+        (info.outbound != null || !running || _proxy == 'DIRECT');
+    final isDirect = !hasRoute
         ? null
         : (info.direct || !running || _proxy == 'DIRECT');
-    final exitChain = info == null
+    final exitChain = !hasRoute
         ? null
         : chains.isNotEmpty
         ? chains.join(' \u2192 ')
@@ -635,7 +651,7 @@ class _SpeedTestViewState extends ConsumerState<SpeedTestView>
             info!.outbound!.rule,
             info.outbound!.rulePayload,
           ].where((s) => s.isNotEmpty).join(' \u00b7 ');
-    final routeRule = info == null
+    final routeRule = !hasRoute
         ? null
         : !running
         ? l.direct
@@ -676,11 +692,35 @@ class _SpeedTestViewState extends ConsumerState<SpeedTestView>
       child: Row(
         children: [
           Expanded(
-            child: Text(
-              message,
-              style: AppTextStyle.body
-                  .of(context)
-                  .copyWith(color: context.colorScheme.error),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  message,
+                  style: AppTextStyle.body
+                      .of(context)
+                      .copyWith(color: context.colorScheme.error),
+                ),
+                if (_errorDetail.isNotEmpty) ...[
+                  const SizedBox(height: 2),
+                  HoverTooltip(
+                    message: _errorDetail,
+                    child: Text(
+                      _errorDetail,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: AppTextStyle.caption1
+                          .of(context)
+                          .copyWith(
+                            color: context.colorScheme.error.withValues(
+                              alpha: 0.82,
+                            ),
+                          ),
+                    ),
+                  ),
+                ],
+              ],
             ),
           ),
           const SizedBox(width: 12),
