@@ -519,15 +519,14 @@ index 71170728..28ee3b12 100644
      }
  
 diff --git a/crates/engine/src/lib.rs b/crates/engine/src/lib.rs
-index ba3f3883..acdcccd2 100644
+index ba3f3883..c8cde3d6 100644
 --- a/crates/engine/src/lib.rs
 +++ b/crates/engine/src/lib.rs
-@@ -61,3 +61,7 @@ pub use tun::TunStartError;
+@@ -61,3 +61,6 @@ pub use tun::TunStartError;
  pub use tun::{InheritedTun, InheritedTunError};
  pub use usage::{UsageBatch, UsageEntry, UsageMeasure};
  pub use views::*;
 +
-+pub use concord_tunnel::ExplainFlow;
 +
 +pub use concord_tunnel::traffic_stats::StatsOptions;
 diff --git a/crates/engine/src/probe/mod.rs b/crates/engine/src/probe/mod.rs
@@ -2214,7 +2213,7 @@ index 263df09b..5698d5a5 100644
  [dev-dependencies]
  concord-common = { workspace = true, features = ["io", "fuzzing"] }
 diff --git a/crates/tunnel/src/lib.rs b/crates/tunnel/src/lib.rs
-index 481dbc6b..7012f14e 100644
+index 481dbc6b..c177ead5 100644
 --- a/crates/tunnel/src/lib.rs
 +++ b/crates/tunnel/src/lib.rs
 @@ -11,6 +11,7 @@ pub mod sniff;
@@ -2225,6 +2224,54 @@ index 481dbc6b..7012f14e 100644
  mod udp;
  mod upstream;
  mod usage;
+@@ -19,7 +20,7 @@ use concord_common::intercept;
+ 
+ pub use dns_upstream::DnsUpstreams;
+ pub use runtime::Parts as RuntimeParts;
+-pub use runtime::{LiveOptions, Runtime, Tunnel, TunnelStatus};
++pub use runtime::{RouteExplanation, LiveOptions, Runtime, Tunnel, TunnelStatus};
+ pub use table::{ConnTable, Registration, Tracked};
+ pub use udp::ConnectionMemory;
+ pub use usage::{SLOT_SECONDS, UsageBytes, UsageKey};
+diff --git a/crates/tunnel/src/runtime.rs b/crates/tunnel/src/runtime.rs
+index 6182ba41..781eb34e 100644
+--- a/crates/tunnel/src/runtime.rs
++++ b/crates/tunnel/src/runtime.rs
+@@ -458,6 +458,22 @@ impl Tunnel {
+         decision.reuse_key(&runtime, &flow)
+     }
+ 
++    pub async fn explain(&self, target: &Address, proxy: Option<&str>) -> Option<RouteExplanation> {
++        let runtime = self.inner.own_runtime().ok()?;
++        let own = Self::own(&runtime, target, proxy);
++        let mut flow = own.flow(concord_common::Network::Tcp, &runtime).ok()?;
++        let decision = route(&mut flow, &runtime, &own.live, Touch::No).await.ok()?;
++        let (rule, payload) = match &decision.rule {
++            Some(rule) => (rule.type_name.to_string(), rule.payload.to_string()),
++            None => (String::new(), String::new()),
++        };
++        Some(RouteExplanation {
++            chain: decision.chain,
++            rule,
++            payload,
++        })
++    }
++
+     pub async fn associate_inner(
+         &self,
+         target: &Address,
+@@ -599,3 +615,10 @@ mod status_tests {
+         assert_eq!(resumed_at, changed_at);
+     }
+ }
++
++#[derive(Clone, Debug)]
++pub struct RouteExplanation {
++    pub chain: Box<[Arc<str>]>,
++    pub rule: String,
++    pub payload: String,
++}
+\ No newline at end of file
 diff --git a/crates/tunnel/src/table.rs b/crates/tunnel/src/table.rs
 index 1c311045..50aa60e1 100644
 --- a/crates/tunnel/src/table.rs

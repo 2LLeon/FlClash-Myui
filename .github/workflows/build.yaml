@@ -3,8 +3,6 @@ run-name: ${{ github.ref_type == 'tag' && format('release {0}', github.ref_name)
 
 on:
   push:
-    branches:
-      - '**'
     tags:
       - 'v*'
   workflow_dispatch:
