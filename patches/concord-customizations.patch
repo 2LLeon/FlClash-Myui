@@ -535,7 +535,7 @@ index ba3f3883..c8cde3d6 100644
 +
 +pub use concord_tunnel::traffic_stats::StatsOptions;
 diff --git a/crates/engine/src/probe/mod.rs b/crates/engine/src/probe/mod.rs
-index ac6e1e07..de311ab6 100644
+index ac6e1e07..e7823ff1 100644
 --- a/crates/engine/src/probe/mod.rs
 +++ b/crates/engine/src/probe/mod.rs
 @@ -4,6 +4,7 @@ mod outbound_ip;
@@ -546,7 +546,7 @@ index ac6e1e07..de311ab6 100644
  #[cfg(test)]
  mod testing;
  #[cfg(test)]
-@@ -47,6 +48,22 @@ pub trait ProbeEnv: Send + Sync {
+@@ -47,6 +48,26 @@ pub trait ProbeEnv: Send + Sync {
      /// route does not fix the exit.
      async fn route(&self, target: &Address, proxy: Option<&str>) -> Option<String>;
  
@@ -562,14 +562,18 @@ index ac6e1e07..de311ab6 100644
 +        Err(io::Error::from(io::ErrorKind::Unsupported))
 +    }
 +
-+    async fn speed_rule(&self, _address: &Address, _proxy: Option<&str>) -> (String, String) {
-+        (String::new(), String::new())
++    async fn speed_explain(
++        &self,
++        _address: &Address,
++        _proxy: Option<&str>,
++    ) -> Option<(Vec<String>, String, String)> {
++        None
 +    }
 +
      fn knows(&self, proxy: &str) -> bool;
  
      fn stamp(&self) -> RouteStamp;
-@@ -151,6 +168,7 @@ mod unit {
+@@ -151,6 +172,7 @@ mod unit {
                  "spotify",
                  "tiktok",
                  "discord",
@@ -593,10 +597,10 @@ index f4d0ec1a..ea1a0427 100644
  }
 diff --git a/crates/engine/src/probe/speed_test.rs b/crates/engine/src/probe/speed_test.rs
 new file mode 100644
-index 00000000..1c727a59
+index 00000000..35b3d5d4
 --- /dev/null
 +++ b/crates/engine/src/probe/speed_test.rs
-@@ -0,0 +1,894 @@
+@@ -0,0 +1,1006 @@
 +use std::collections::HashMap;
 +use std::convert::Infallible;
 +use std::io;
@@ -676,6 +680,39 @@ index 00000000..1c727a59
 +    text.chars().take(max_chars).collect()
 +}
 +
++fn is_retryable_connect_error(error: &io::Error) -> bool {
++    if matches!(
++        error.kind(),
++        io::ErrorKind::ConnectionReset
++            | io::ErrorKind::ConnectionAborted
++            | io::ErrorKind::BrokenPipe
++            | io::ErrorKind::UnexpectedEof
++    ) {
++        return true;
++    }
++    let msg = error.to_string().to_ascii_lowercase();
++    msg.contains("anytls session closed")
++        || msg.contains("session closed")
++        || msg.contains("connection reset")
++        || msg.contains("broken pipe")
++        || msg.contains("unexpected eof")
++        || msg.contains("early eof")
++}
++
++fn record_route(state: &Mutex<Value>, chains: &[String], rule: &str, payload: &str) {
++    if chains.is_empty() && rule.is_empty() && payload.is_empty() {
++        return;
++    }
++    let mut state = lock(state);
++    state["outbound"] = json!({"chains": chains, "rule": rule, "rule-payload": payload});
++    state["direct"] = json!(
++        chains
++            .first()
++            .is_some_and(|name| name.eq_ignore_ascii_case("direct"))
++            || chains.is_empty()
++    );
++}
++
 +fn is_redirect(status: StatusCode) -> bool {
 +    matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308)
 +}
@@ -753,7 +790,6 @@ index 00000000..1c727a59
 +            });
 +            (Sender::H3(requests, endpoint, connection), chains)
 +        } else {
-+            let dialed = env.dial(&address, pin).await?;
 +            let alpn = vec![if protocol == "h2" { "h2" } else { "http/1.1" }.to_owned()];
 +            let tls = TlsConnector::new(
 +                TlsOptions {
@@ -773,7 +809,33 @@ index 00000000..1c727a59
 +                )
 +            })
 +            .map_err(io_error)?;
-+            let stream = tls.connect(dialed.stream, host).await?;
++            let mut connected = None;
++            for attempt in 0..3 {
++                let dialed = match env.dial(&address, pin).await {
++                    Ok(dialed) => dialed,
++                    Err(err) if attempt < 2 && is_retryable_connect_error(&err) => {
++                        tracing::debug!(
++                            "speed test connect retry {attempt} on transient error: {err}"
++                        );
++                        continue;
++                    }
++                    Err(err) => return Err(err),
++                };
++                match tls.connect(dialed.stream, host).await {
++                    Ok(stream) => {
++                        connected = Some((stream, dialed.chains));
++                        break;
++                    }
++                    Err(err) if attempt < 2 && is_retryable_connect_error(&err) => {
++                        tracing::debug!(
++                            "speed test connect retry {attempt} on transient error: {err}"
++                        );
++                        continue;
++                    }
++                    Err(err) => return Err(err),
++                }
++            }
++            let (stream, dialed_chains) = connected.expect("retry loop returns or breaks");
 +            let io: BoxStream = Box::new(stream);
 +            let sender = if protocol == "h2" {
 +                let (sender, connection) = http2::handshake(TokioExecutor::new(), TokioIo::new(io))
@@ -791,7 +853,7 @@ index 00000000..1c727a59
 +                });
 +                Sender::H1(sender)
 +            };
-+            (sender, dialed.chains)
++            (sender, dialed_chains)
 +        };
 +        Ok(Self {
 +            sender,
@@ -1015,14 +1077,15 @@ index 00000000..1c727a59
 +    .then_some(url)
 +}
 +
-+async fn latency_probe(
++async fn latency_probe_with_timeout(
 +    env: &dyn ProbeEnv,
 +    target_url: Url,
 +    proxy: &str,
 +    protocol: &str,
++    limit: Duration,
 +) -> io::Result<(Session, f64)> {
 +    let path = path_and_query(&target_url);
-+    timeout(Duration::from_secs(8), async {
++    timeout(limit, async {
 +        let mut session = Session::connect(env, target_url, proxy, protocol).await?;
 +        let (latency, _) = session
 +            .transfer(&path, &Bytes::new(), 512 * 1024, false, &Arc::new(AtomicU64::new(0)))
@@ -1030,6 +1093,15 @@ index 00000000..1c727a59
 +        Ok((session, latency))
 +    })
 +    .await?
++}
++
++async fn latency_probe(
++    env: &dyn ProbeEnv,
++    target_url: Url,
++    proxy: &str,
++    protocol: &str,
++) -> io::Result<(Session, f64)> {
++    latency_probe_with_timeout(env, target_url, proxy, protocol, Duration::from_secs(8)).await
 +}
 +
 +impl Prober {
@@ -1173,23 +1245,32 @@ index 00000000..1c727a59
 +        }
 +        let text = self.fetch_text(url.as_str(), proxy, 256 * 1024).await?;
 +        let rows: Vec<Value> = serde_json::from_str(&text).map_err(io_error)?;
-+        let mut probes = FuturesUnordered::new();
-+        for row in rows.into_iter().take(10) {
-+            if let Some(base) = server_url(&row) {
-+                probes.push(async move {
-+                    let mut row = row;
-+                    let target = base
-+                        .join("/latency.txt")
-+                        .unwrap_or_else(|_| base.clone());
-+                    let (latency, err) = match latency_probe(&*self.env, target, proxy, "h1").await {
-+                        Ok((_, latency)) => (latency, None),
-+                        Err(error) => (0.0, Some(error.to_string())),
-+                    };
-+                    row["latency"] = json!(latency);
-+                    (row, err)
-+                });
-+            }
-+        }
++        let candidates: Vec<(Value, Url)> = rows
++            .into_iter()
++            .take(10)
++            .filter_map(|row| server_url(&row).map(|base| (row, base)))
++            .collect();
++        let mut probes = futures_util::stream::iter(candidates)
++            .map(|(mut row, base)| async move {
++                let target = base
++                    .join("/latency.txt")
++                    .unwrap_or_else(|_| base.clone());
++                let (latency, err) = match latency_probe_with_timeout(
++                    &*self.env,
++                    target,
++                    proxy,
++                    "h1",
++                    Duration::from_secs(4),
++                )
++                .await
++                {
++                    Ok((_, latency)) => (latency, None),
++                    Err(error) => (0.0, Some(error.to_string())),
++                };
++                row["latency"] = json!(latency);
++                (row, err)
++            })
++            .buffer_unordered(4);
 +        let mut result = Vec::new();
 +        let mut last_error = None;
 +        while let Some((row, err)) = probes.next().await {
@@ -1254,6 +1335,7 @@ index 00000000..1c727a59
 +        if proxy.is_empty() {
 +            self.env.resumed().await;
 +        }
++        let pin = (!proxy.is_empty()).then_some(proxy);
 +        let (provider, streams, duration, requested) = {
 +            let state = lock(state);
 +            (
@@ -1263,6 +1345,21 @@ index 00000000..1c727a59
 +                state["protocol"].as_str().unwrap_or("h2").to_owned(),
 +            )
 +        };
++        let initial_address = match provider.as_str() {
++            "cloudflare" => Address::new("speed.cloudflare.com", 443),
++            "speedtest" => server_url(&params["server"])
++                .map(|u| {
++                    Address::new(
++                        u.host_str().unwrap_or_default(),
++                        u.port_or_known_default().unwrap_or(443),
++                    )
++                })
++                .unwrap_or_else(|| Address::new("www.speedtest.net", 443)),
++            _ => Address::new("mensura.cdn-apple.com", 443),
++        };
++        if let Some((chains, rule, payload)) = self.env.speed_explain(&initial_address, pin).await {
++            record_route(state, &chains, &rule, &payload);
++        }
 +        let target = match provider.as_str() {
 +            "cloudflare" => self
 +                .prepare_cloudflare(proxy)
@@ -1277,7 +1374,22 @@ index 00000000..1c727a59
 +                .await
 +                .map_err(|e| context_error("apple", e))?,
 +        };
++        let rule_url = &target.download_url;
++        let address = Address::new(
++            rule_url.host_str().unwrap_or_default(),
++            rule_url.port_or_known_default().unwrap_or(443),
++        );
++        let explained = self.env.speed_explain(&address, pin).await;
++        {
++            let mut state = lock(state);
++            state["provider"] = json!(provider);
++            state["server"] = target.server.clone();
++        }
++        if let Some((chains, rule, payload)) = &explained {
++            record_route(state, chains, rule, payload);
++        }
 +        let mut protocol = requested.as_str();
++        let mut h1_retries = 0u8;
 +        let (mut session, first) = loop {
 +            match latency_probe(&*self.env, target.latency_url.clone(), proxy, protocol).await {
 +                Ok(result) => break result,
@@ -1289,20 +1401,24 @@ index 00000000..1c727a59
 +                    tracing::warn!("speed test h2 latency probe failed, falling back to h1: {error}");
 +                    protocol = "h1";
 +                }
++                Err(error)
++                    if protocol == "h1"
++                        && h1_retries < 1
++                        && is_retryable_connect_error(&error) =>
++                {
++                    h1_retries += 1;
++                    tracing::warn!(
++                        "speed test h1 latency probe hit transient error, retrying: {error}"
++                    );
++                }
 +                Err(error) => {
 +                    return Err(context_error(&format!("latency({protocol})"), error));
 +                }
 +            }
 +        };
-+        let rule_url = &target.download_url;
-+        let address = Address::new(
-+            rule_url.host_str().unwrap_or_default(),
-+            rule_url.port_or_known_default().unwrap_or(443),
-+        );
-+        let (rule, payload) = self
-+            .env
-+            .speed_rule(&address, (!proxy.is_empty()).then_some(proxy))
-+            .await;
++        let (rule, payload) = explained
++            .map(|(_, rule, payload)| (rule, payload))
++            .unwrap_or_default();
 +        {
 +            let mut state = lock(state);
 +            state["provider"] = json!(provider);
@@ -1493,7 +1609,7 @@ index 00000000..1c727a59
 +}
 \ No newline at end of file
 diff --git a/crates/engine/src/probe_env.rs b/crates/engine/src/probe_env.rs
-index 961e3bf9..43f6a960 100644
+index 961e3bf9..595af78c 100644
 --- a/crates/engine/src/probe_env.rs
 +++ b/crates/engine/src/probe_env.rs
 @@ -2,7 +2,7 @@ use std::io;
@@ -1505,7 +1621,7 @@ index 961e3bf9..43f6a960 100644
  use concord_tls::TrustStore;
  use concord_tunnel::Tunnel;
  
-@@ -33,6 +33,58 @@ impl ProbeEnv for TunnelProbes {
+@@ -33,6 +33,64 @@ impl ProbeEnv for TunnelProbes {
          self.tunnel.probe_route(target, proxy).await
      }
  
@@ -1553,12 +1669,18 @@ index 961e3bf9..43f6a960 100644
 +        ))
 +    }
 +
-+    async fn speed_rule(&self, address: &Address, proxy: Option<&str>) -> (String, String) {
-+        self.tunnel
-+            .explain(address, proxy)
-+            .await
-+            .map(|route| (route.rule, route.payload))
-+            .unwrap_or_default()
++    async fn speed_explain(
++        &self,
++        address: &Address,
++        proxy: Option<&str>,
++    ) -> Option<(Vec<String>, String, String)> {
++        self.tunnel.explain(address, proxy).await.map(|route| {
++            (
++                route.chain.iter().map(ToString::to_string).collect(),
++                route.rule,
++                route.payload,
++            )
++        })
 +    }
 +
      fn knows(&self, proxy: &str) -> bool {
