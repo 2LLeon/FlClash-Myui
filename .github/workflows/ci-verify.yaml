@@ -2,6 +2,9 @@ name: ci-verify
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - v0.9.7-myui
 
 permissions:
   contents: write
@@ -50,7 +53,7 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A lib/l10n lib/**/generated pubspec.lock || true
           if ! git diff --cached --quiet; then
-            git commit -m "chore: regenerate l10n and build_runner outputs for v0.9.7"
+            git commit -m "chore: regenerate l10n and build_runner outputs for v0.9.7 [skip ci]"
             git push origin "HEAD:${{ github.ref_name }}"
           else
             echo "No generated file changes to commit."
