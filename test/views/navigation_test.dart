@@ -48,6 +48,7 @@ void main() {
       PageLabel.logs,
       PageLabel.usage,
       PageLabel.speedTest,
+      PageLabel.ipQuery,
       PageLabel.tools,
     ]);
     expect(labelsFor(NavigationItemMode.desktop, capturing: true), [
@@ -58,6 +59,7 @@ void main() {
       PageLabel.logs,
       PageLabel.usage,
       PageLabel.speedTest,
+      PageLabel.ipQuery,
       PageLabel.tools,
     ]);
   });
@@ -92,6 +94,17 @@ void main() {
     for (final mode in NavigationItemMode.values) {
       expect(
         labelsFor(mode).contains(PageLabel.speedTest),
+        mode == NavigationItemMode.desktop ||
+            mode == NavigationItemMode.moreFull,
+        reason: '$mode',
+      );
+    }
+  });
+
+  test('ip query sits in the desktop sidebar and mobile tools list', () {
+    for (final mode in NavigationItemMode.values) {
+      expect(
+        labelsFor(mode).contains(PageLabel.ipQuery),
         mode == NavigationItemMode.desktop ||
             mode == NavigationItemMode.moreFull,
         reason: '$mode',
