@@ -118,7 +118,7 @@ class SpeedTestState {
   final String error;
   const SpeedTestState({
     this.id = '',
-    this.provider = 'speedtest',
+    this.provider = 'apple',
     this.protocol = 'h1',
     this.fallback = false,
     this.streams = 8,
@@ -141,7 +141,7 @@ class SpeedTestState {
   });
   factory SpeedTestState.fromJson(Map<String, Object?> json) => SpeedTestState(
     id: json['id'] as String? ?? '',
-    provider: json['provider'] as String? ?? 'speedtest',
+    provider: json['provider'] as String? ?? 'apple',
     protocol: json['protocol'] as String? ?? 'h1',
     fallback: json['fallback'] as bool? ?? false,
     streams: (json['streams'] as num?)?.toInt() ?? 8,
@@ -198,17 +198,24 @@ class SpeedTestState {
 
 class SpeedTestSettings {
   const SpeedTestSettings({
+    this.provider = 'apple',
     this.protocol = 'h2',
     this.duration = 10,
     this.multiThread = true,
     this.server,
   });
+  final String provider;
   final String protocol;
   final int duration;
   final bool multiThread;
   final SpeedTestNode? server;
   factory SpeedTestSettings.fromJson(Map<String, Object?> json) =>
       SpeedTestSettings(
+        provider: switch (json['provider']) {
+          'cloudflare' => 'cloudflare',
+          'speedtest' => 'speedtest',
+          _ => 'apple',
+        },
         protocol: json['protocol'] == 'h3' ? 'h3' : 'h2',
         duration: const [5, 10, 15, 20].contains(json['duration'])
             ? json['duration'] as int
@@ -219,18 +226,21 @@ class SpeedTestSettings {
             : null,
       );
   SpeedTestSettings copyWith({
+    String? provider,
     String? protocol,
     int? duration,
     bool? multiThread,
     SpeedTestNode? server,
     bool automatic = false,
   }) => SpeedTestSettings(
+    provider: provider ?? this.provider,
     protocol: protocol ?? this.protocol,
     duration: duration ?? this.duration,
     multiThread: multiThread ?? this.multiThread,
     server: automatic ? null : server ?? this.server,
   );
   Map<String, Object?> toJson() => {
+    'provider': provider,
     'protocol': protocol,
     'duration': duration,
     'multiThread': multiThread,
@@ -238,10 +248,11 @@ class SpeedTestSettings {
   };
   Map<String, Object?> toParams(String proxy, String id) => {
     'id': id,
+    'provider': provider,
     'proxy': proxy,
     'protocol': protocol,
     'duration': duration,
-    if (server case final value?) 'server': value.toJson(),
+    if (provider == 'speedtest' && server != null) 'server': server!.toJson(),
     'streams': multiThread ? 8 : 1,
   };
 }

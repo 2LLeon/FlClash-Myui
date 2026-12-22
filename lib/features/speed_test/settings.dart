@@ -70,14 +70,31 @@ class _SpeedTestSettingsViewState extends State<SpeedTestSettingsView> {
           children: [
             generateSection(
               items: [
-                ListItem(
-                  title: Text(l.speedTestServer),
-                  subtitle: Text(
-                    _settings.server?.title ?? l.speedTestServerAutoDesc,
+                ListItem<String>.options(
+                  title: Text(
+                    Localizations.localeOf(context).languageCode == 'zh'
+                        ? '测速源'
+                        : 'Provider',
                   ),
-                  trailing: const GlyphIcon(AppGlyphs.chevronForward),
-                  onTap: _pickServer,
+                  options: const ['apple', 'cloudflare', 'speedtest'],
+                  value: _settings.provider,
+                  textBuilder: (value) => switch (value) {
+                    'cloudflare' => 'Cloudflare',
+                    'speedtest' => 'Speedtest (Ookla)',
+                    _ => 'Apple',
+                  },
+                  onChanged: (value) =>
+                      _change(_settings.copyWith(provider: value)),
                 ),
+                if (_settings.provider == 'speedtest')
+                  ListItem(
+                    title: Text(l.speedTestServer),
+                    subtitle: Text(
+                      _settings.server?.title ?? l.speedTestServerAutoDesc,
+                    ),
+                    trailing: const GlyphIcon(AppGlyphs.chevronForward),
+                    onTap: _pickServer,
+                  ),
               ],
             ),
             generateSection(

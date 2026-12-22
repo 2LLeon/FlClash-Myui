@@ -47,10 +47,10 @@ index 8cddef1b..1a128a3d 100644
      fn state(&self) -> EngineStatus {
 diff --git a/crates/api/src/control/customization.rs b/crates/api/src/control/customization.rs
 new file mode 100644
-index 00000000..e1052e9f
+index 00000000..941001a9
 --- /dev/null
 +++ b/crates/api/src/control/customization.rs
-@@ -0,0 +1,319 @@
+@@ -0,0 +1,324 @@
 +use std::collections::BTreeMap;
 +use std::net::IpAddr;
 +
@@ -300,8 +300,13 @@ index 00000000..e1052e9f
 +            "expected h1, h2, or h3",
 +        ));
 +    }
++    let provider = match params.provider.as_str() {
++        "cloudflare" => "cloudflare",
++        "speedtest" => "speedtest",
++        _ => "apple",
++    };
 +    Ok(json!({
-+        "id": params.id, "phase": "connecting", "provider": "speedtest",
++        "id": params.id, "phase": "connecting", "provider": provider,
 +        "protocol": params.protocol, "streams": params.streams.clamp(1, 16),
 +        "duration": params.duration.clamp(5, 20),
 +    }))
@@ -588,10 +593,11 @@ index f4d0ec1a..ea1a0427 100644
  }
 diff --git a/crates/engine/src/probe/speed_test.rs b/crates/engine/src/probe/speed_test.rs
 new file mode 100644
-index 00000000..8254e43d
+index 00000000..7fb3721d
 --- /dev/null
 +++ b/crates/engine/src/probe/speed_test.rs
-@@ -0,0 +1,618 @@
+@@ -0,0 +1,784 @@
++use std::collections::HashMap;
 +use std::convert::Infallible;
 +use std::io;
 +use std::sync::atomic::{AtomicU64, Ordering};
@@ -616,8 +622,11 @@ index 00000000..8254e43d
 +
 +const DIRECTORY: &str =
 +    "https://www.speedtest.net/api/js/servers?engine=js&limit=10&https_functional=true";
++const APPLE_CONFIG: &str = "https://mensura.cdn-apple.com/api/v1/gm/config";
++const CLOUDFLARE_HOST: &str = "https://speed.cloudflare.com";
 +const BLOCK: usize = 64 * 1024;
 +const TRANSFER: usize = 25_000_000;
++const DOWNLOAD_LIMIT: usize = 256 * 1024 * 1024;
 +
 +type RequestBody = BoxBody<Bytes, Infallible>;
 +
@@ -638,6 +647,13 @@ index 00000000..8254e43d
 +    lifetime: CancellationToken,
 +}
 +
++struct SpeedTarget {
++    latency_url: Url,
++    download_url: Url,
++    upload_url: Url,
++    server: Value,
++}
++
 +impl Drop for Session {
 +    fn drop(&mut self) {
 +        self.lifetime.cancel();
@@ -650,6 +666,37 @@ index 00000000..8254e43d
 +
 +fn io_error(error: impl std::fmt::Display) -> io::Error {
 +    io::Error::other(error.to_string())
++}
++
++fn path_and_query(url: &Url) -> String {
++    let slice = &url[Position::BeforePath..Position::AfterQuery];
++    if slice.is_empty() {
++        "/".to_owned()
++    } else {
++        slice.to_owned()
++    }
++}
++
++fn parse_apple_endpoint(host: &str) -> (String, String) {
++    let prefix = host.split(['-', '.']).next().unwrap_or_default();
++    let bytes = prefix.as_bytes();
++    if bytes.len() >= 5 && bytes[..5].iter().all(|b| b.is_ascii_alphabetic()) {
++        let country = String::from_utf8_lossy(&bytes[..2]).to_ascii_uppercase();
++        let colo = String::from_utf8_lossy(&bytes[2..5]).to_ascii_uppercase();
++        (country, colo)
++    } else {
++        (String::new(), String::new())
++    }
++}
++
++fn parse_cf_trace(body: &str) -> HashMap<String, String> {
++    let mut map = HashMap::new();
++    for line in body.lines() {
++        if let Some((k, v)) = line.trim().split_once('=') {
++            map.insert(k.to_owned(), v.to_owned());
++        }
++    }
++    map
 +}
 +
 +impl Session {
@@ -897,20 +944,15 @@ index 00000000..8254e43d
 +
 +async fn latency_probe(
 +    env: &dyn ProbeEnv,
-+    base: Url,
++    target_url: Url,
 +    proxy: &str,
 +    protocol: &str,
 +) -> io::Result<(Session, f64)> {
-+    timeout(Duration::from_secs(4), async {
-+        let mut session = Session::connect(env, base, proxy, protocol).await?;
++    let path = path_and_query(&target_url);
++    timeout(Duration::from_secs(6), async {
++        let mut session = Session::connect(env, target_url, proxy, protocol).await?;
 +        let (latency, _) = session
-+            .transfer(
-+                "/latency.txt",
-+                &Bytes::new(),
-+                32 * 1024,
-+                false,
-+                &Arc::new(AtomicU64::new(0)),
-+            )
++            .transfer(&path, &Bytes::new(), 512 * 1024, false, &Arc::new(AtomicU64::new(0)))
 +            .await?;
 +        Ok((session, latency))
 +    })
@@ -918,12 +960,123 @@ index 00000000..8254e43d
 +}
 +
 +impl Prober {
++    async fn fetch_text(&self, url_str: &str, proxy: &str, max_bytes: usize) -> io::Result<String> {
++        let url = Url::parse(url_str).map_err(io_error)?;
++        let path = path_and_query(&url);
++        let mut session = timeout(
++            Duration::from_secs(8),
++            Session::connect(&*self.env, url, proxy, "h1"),
++        )
++        .await??;
++        let (_, body) = timeout(
++            Duration::from_secs(8),
++            session.transfer(
++                &path,
++                &Bytes::new(),
++                max_bytes,
++                true,
++                &Arc::new(AtomicU64::new(0)),
++            ),
++        )
++        .await??;
++        String::from_utf8(body).map_err(io_error)
++    }
++
++    async fn prepare_apple(&self, proxy: &str) -> io::Result<SpeedTarget> {
++        let text = self.fetch_text(APPLE_CONFIG, proxy, 64 * 1024).await?;
++        let cfg: Value = serde_json::from_str(&text).map_err(io_error)?;
++        let endpoint = cfg["test_endpoint"].as_str().unwrap_or_default().to_owned();
++        let urls = &cfg["urls"];
++        let large = urls["large_https_download_url"]
++            .as_str()
++            .filter(|s| !s.is_empty())
++            .ok_or_else(|| io_error("missing Apple download URL"))?;
++        let upload = urls["https_upload_url"]
++            .as_str()
++            .filter(|s| !s.is_empty())
++            .ok_or_else(|| io_error("missing Apple upload URL"))?;
++        let small = urls["small_https_download_url"]
++            .as_str()
++            .filter(|s| !s.is_empty())
++            .unwrap_or(large);
++        let (country, colo) = parse_apple_endpoint(&endpoint);
++        Ok(SpeedTarget {
++            latency_url: Url::parse(small).map_err(io_error)?,
++            download_url: Url::parse(large).map_err(io_error)?,
++            upload_url: Url::parse(upload).map_err(io_error)?,
++            server: json!({
++                "host": endpoint,
++                "country": country,
++                "colo": colo,
++                "sponsor": "Apple",
++            }),
++        })
++    }
++
++    async fn prepare_cloudflare(&self, proxy: &str) -> io::Result<SpeedTarget> {
++        let trace_url = format!("{CLOUDFLARE_HOST}/cdn-cgi/trace");
++        let text = self.fetch_text(&trace_url, proxy, 16 * 1024).await?;
++        let trace = parse_cf_trace(&text);
++        let ip = trace.get("ip").cloned().unwrap_or_default();
++        if ip.is_empty() {
++            return Err(io_error("cloudflare trace missing ip"));
++        }
++        let colo = trace
++            .get("colo")
++            .map(|s| s.to_ascii_uppercase())
++            .unwrap_or_default();
++        let country = trace
++            .get("loc")
++            .map(|s| s.to_ascii_uppercase())
++            .unwrap_or_default();
++        Ok(SpeedTarget {
++            latency_url: Url::parse(&format!("{CLOUDFLARE_HOST}/__down?bytes=0"))
++                .map_err(io_error)?,
++            download_url: Url::parse(&format!("{CLOUDFLARE_HOST}/__down?bytes={TRANSFER}"))
++                .map_err(io_error)?,
++            upload_url: Url::parse(&format!("{CLOUDFLARE_HOST}/__up")).map_err(io_error)?,
++            server: json!({
++                "ip": ip,
++                "colo": colo,
++                "country": country,
++                "host": "speed.cloudflare.com",
++                "sponsor": "Cloudflare",
++            }),
++        })
++    }
++
++    async fn prepare_ookla(&self, params: &Value, proxy: &str) -> io::Result<SpeedTarget> {
++        let server = if server_url(&params["server"]).is_some() {
++            params["server"].clone()
++        } else {
++            self.speed_servers(proxy, "")
++                .await?
++                .into_iter()
++                .find(|row| row["latency"].as_f64().is_some_and(|ms| ms > 0.0))
++                .ok_or_else(|| io_error("no reachable Speedtest server"))?
++        };
++        let base = server_url(&server).ok_or_else(|| io_error("invalid speed test server"))?;
++        Ok(SpeedTarget {
++            latency_url: base.join("/latency.txt").map_err(io_error)?,
++            download_url: base
++                .join(&format!("/download?size={TRANSFER}"))
++                .map_err(io_error)?,
++            upload_url: base.join("/upload").map_err(io_error)?,
++            server: json!({
++                "host": server["host"],
++                "country": server["cc"],
++                "city": server["name"],
++                "sponsor": server["sponsor"],
++            }),
++        })
++    }
++
 +    pub async fn speed_servers(&self, proxy: &str, search: &str) -> io::Result<Vec<Value>> {
 +        let mut url = Url::parse(DIRECTORY).expect("fixed Speedtest directory URL");
 +        if !search.trim().is_empty() {
 +            url.query_pairs_mut().append_pair("search", search.trim());
 +        }
-+        let path = url[Position::BeforePath..Position::AfterQuery].to_owned();
++        let path = path_and_query(&url);
 +        let mut session = timeout(
 +            Duration::from_secs(8),
 +            Session::connect(&*self.env, url, proxy, "h1"),
@@ -946,7 +1099,10 @@ index 00000000..8254e43d
 +            if let Some(base) = server_url(&row) {
 +                probes.push(async move {
 +                    let mut row = row;
-+                    let latency = latency_probe(&*self.env, base, proxy, "h1")
++                    let target = base
++                        .join("/latency.txt")
++                        .unwrap_or_else(|_| base.clone());
++                    let latency = latency_probe(&*self.env, target, proxy, "h1")
 +                        .await
 +                        .map_or(0.0, |(_, latency)| latency);
 +                    row["latency"] = json!(latency);
@@ -1005,36 +1161,33 @@ index 00000000..8254e43d
 +        if !proxy.is_empty() && !self.env.knows(proxy) {
 +            return Err(io_error("unknown outbound"));
 +        }
-+        let (streams, duration, requested) = {
++        let (provider, streams, duration, requested) = {
 +            let state = lock(state);
 +            (
++                state["provider"].as_str().unwrap_or("apple").to_owned(),
 +                state["streams"].as_u64().unwrap_or(1) as usize,
 +                Duration::from_secs(state["duration"].as_u64().unwrap_or(10)),
 +                state["protocol"].as_str().unwrap_or("h2").to_owned(),
 +            )
 +        };
-+        let server = if server_url(&params["server"]).is_some() {
-+            params["server"].clone()
-+        } else {
-+            self.speed_servers(proxy, "")
-+                .await?
-+                .into_iter()
-+                .find(|row| row["latency"].as_f64().is_some_and(|ms| ms > 0.0))
-+                .ok_or_else(|| io_error("no reachable Speedtest server"))?
++        let target = match provider.as_str() {
++            "cloudflare" => self.prepare_cloudflare(proxy).await?,
++            "speedtest" => self.prepare_ookla(params, proxy).await?,
++            _ => self.prepare_apple(proxy).await?,
 +        };
-+        let base = server_url(&server).ok_or_else(|| io_error("invalid speed test server"))?;
 +        let mut protocol = requested.as_str();
 +        let (mut session, first) = loop {
-+            match latency_probe(&*self.env, base.clone(), proxy, protocol).await {
++            match latency_probe(&*self.env, target.latency_url.clone(), proxy, protocol).await {
 +                Ok(result) => break result,
 +                Err(_) if protocol == "h3" => protocol = "h2",
 +                Err(_) if protocol == "h2" => protocol = "h1",
 +                Err(error) => return Err(error),
 +            }
 +        };
++        let rule_url = &target.download_url;
 +        let address = Address::new(
-+            base.host_str().unwrap_or_default(),
-+            base.port_or_known_default().unwrap_or(443),
++            rule_url.host_str().unwrap_or_default(),
++            rule_url.port_or_known_default().unwrap_or(443),
 +        );
 +        let (rule, payload) = self
 +            .env
@@ -1042,29 +1195,32 @@ index 00000000..8254e43d
 +            .await;
 +        {
 +            let mut state = lock(state);
-+            state["server"] = json!({"host":server["host"], "country":server["cc"], "city":server["name"], "sponsor":server["sponsor"]});
++            state["provider"] = json!(provider);
++            state["server"] = target.server;
 +            state["protocol"] = json!(protocol);
 +            state["fallback"] = json!(protocol != requested);
 +            state["outbound"] =
-+                json!({"chains":session.chains, "rule": rule, "rule-payload": payload});
++                json!({"chains": session.chains, "rule": rule, "rule-payload": payload});
 +            state["direct"] = json!(
 +                session
 +                    .chains
 +                    .first()
 +                    .is_some_and(|name| name.eq_ignore_ascii_case("direct"))
++                    || session.chains.is_empty()
 +            );
 +            state["latency"] = json!(first);
 +        }
 +        if probe_only {
 +            return Ok(());
 +        }
++        let latency_path = path_and_query(&target.latency_url);
 +        lock(state)["phase"] = json!("latency");
 +        let mut samples = vec![first];
 +        let counter = Arc::new(AtomicU64::new(0));
 +        for n in 1..20 {
 +            let latency = timeout(
-+                Duration::from_secs(3),
-+                session.transfer("/latency.txt", &Bytes::new(), 32 * 1024, false, &counter),
++                Duration::from_secs(4),
++                session.transfer(&latency_path, &Bytes::new(), 512 * 1024, false, &counter),
 +            )
 +            .await;
 +            if let Ok(Ok((ms, _))) = latency {
@@ -1084,10 +1240,24 @@ index 00000000..8254e43d
 +            state["latency"] = json!(median);
 +            state["jitter"] = json!(jitter);
 +        }
-+        let payload = upload_payload();
-+        for (phase, endpoint, body) in [
-+            ("download", "/download?size=25000000", Bytes::new()),
-+            ("upload", "/upload", payload),
++        let upload_body = upload_payload();
++        let down_path = path_and_query(&target.download_url);
++        let up_path = path_and_query(&target.upload_url);
++        for (phase, phase_url, phase_path, body, max_body) in [
++            (
++                "download",
++                target.download_url.clone(),
++                down_path,
++                Bytes::new(),
++                DOWNLOAD_LIMIT,
++            ),
++            (
++                "upload",
++                target.upload_url.clone(),
++                up_path,
++                upload_body,
++                TRANSFER + BLOCK,
++            ),
 +        ] {
 +            {
 +                let mut value = lock(state);
@@ -1098,14 +1268,15 @@ index 00000000..8254e43d
 +            let mut workers = FuturesUnordered::new();
 +            for _ in 0..streams {
 +                let counter = counter.clone();
-+                let base = base.clone();
++                let base = phase_url.clone();
++                let path = phase_path.clone();
 +                let body = body.clone();
 +                let env = &*self.env;
 +                workers.push(async move {
 +                    let mut connection = Session::connect(env, base, proxy, protocol).await?;
 +                    loop {
 +                        connection
-+                            .transfer(endpoint, &body, TRANSFER + BLOCK, false, &counter)
++                            .transfer(&path, &body, max_body, false, &counter)
 +                            .await?;
 +                    }
 +                    #[allow(unreachable_code)]
@@ -1122,7 +1293,7 @@ index 00000000..8254e43d
 +            let mut tick = tokio::time::interval(Duration::from_millis(200));
 +            let mut ping = Box::pin(loaded_latency_from(
 +                &*self.env,
-+                base.clone(),
++                target.latency_url.clone(),
 +                proxy,
 +                protocol,
 +            ));
@@ -1132,7 +1303,7 @@ index 00000000..8254e43d
 +                    Some(result) = workers.next() => { if workers.is_empty() { result?; break; } }
 +                    ms = &mut ping => {
 +                        if let Some(ms) = ms { loaded.push(ms); }
-+                        ping.set(loaded_latency_from(&*self.env, base.clone(), proxy, protocol));
++                        ping.set(loaded_latency_from(&*self.env, target.latency_url.clone(), proxy, protocol));
 +                    },
 +                    _ = tick.tick() => {
 +                        let bytes = counter.load(Ordering::Relaxed);
@@ -1172,12 +1343,12 @@ index 00000000..8254e43d
 +
 +async fn loaded_latency_from(
 +    env: &dyn ProbeEnv,
-+    base: Url,
++    target_url: Url,
 +    proxy: &str,
 +    protocol: &str,
 +) -> Option<f64> {
 +    tokio::time::sleep(Duration::from_millis(400)).await;
-+    latency_probe(env, base, proxy, protocol)
++    latency_probe(env, target_url, proxy, protocol)
 +        .await
 +        .ok()
 +        .map(|(_, ms)| ms)
@@ -1210,6 +1381,7 @@ index 00000000..8254e43d
 +    }
 +    Bytes::from(data)
 +}
+\ No newline at end of file
 diff --git a/crates/engine/src/probe_env.rs b/crates/engine/src/probe_env.rs
 index 961e3bf9..43f6a960 100644
 --- a/crates/engine/src/probe_env.rs
@@ -1322,10 +1494,10 @@ index 69cd7b83..20e2c3f9 100644
          pub name: String,
 diff --git a/crates/proto/src/types/customization.rs b/crates/proto/src/types/customization.rs
 new file mode 100644
-index 00000000..ef24c040
+index 00000000..828a806e
 --- /dev/null
 +++ b/crates/proto/src/types/customization.rs
-@@ -0,0 +1,75 @@
+@@ -0,0 +1,77 @@
 +use super::Json;
 +
 +dto! {
@@ -1341,6 +1513,8 @@ index 00000000..ef24c040
 +
 +    pub struct SpeedTestParams {
 +        pub id: String,
++        #[serde(default)]
++        pub provider: String,
 +        pub proxy: String,
 +        pub protocol: String,
 +        pub duration: u64,

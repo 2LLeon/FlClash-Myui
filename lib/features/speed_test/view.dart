@@ -340,6 +340,28 @@ class _SpeedTestViewState extends ConsumerState<SpeedTestView>
     );
   }
 
+  Future<void> _switchProvider(String provider) async {
+    if (_testing || _confirming || provider == _settings.provider) return;
+    final next = _settings.copyWith(
+      provider: provider,
+      automatic: provider != 'speedtest',
+    );
+    setState(() {
+      _settings = next;
+      _state = null;
+      _probe = null;
+      _error = null;
+    });
+    unawaited(ref.read(speedTestStoreProvider.notifier).settings(next));
+    await _detect();
+  }
+
+  String _providerLabel(String provider) => switch (provider) {
+    'cloudflare' => 'Cloudflare',
+    'speedtest' => 'Speedtest',
+    _ => 'Apple',
+  };
+
   @override
   void dispose() {
     unawaited(_updates.cancel());
@@ -431,11 +453,46 @@ class _SpeedTestViewState extends ConsumerState<SpeedTestView>
               ),
               const SizedBox(width: 10),
               Expanded(
-                child: Text(
-                  'Speedtest',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: AppTextStyle.headline.of(context, emphasized: true),
+                child: Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    for (final item in const ['apple', 'cloudflare', 'speedtest'])
+                      GestureDetector(
+                        onTap: _testing || _confirming || !_loaded
+                            ? null
+                            : () => unawaited(_switchProvider(item)),
+                        child: DecoratedBox(
+                          decoration: ShapeDecoration(
+                            color: _settings.provider == item
+                                ? color.withValues(alpha: 0.14)
+                                : DashboardColors.of(context).tone,
+                            shape: AppShape.full,
+                          ),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 4,
+                            ),
+                            child: Text(
+                              _providerLabel(item),
+                              maxLines: 1,
+                              style: AppTextStyle.footnote
+                                  .of(
+                                    context,
+                                    emphasized: _settings.provider == item,
+                                  )
+                                  .copyWith(
+                                    color: _settings.provider == item
+                                        ? color
+                                        : context.colorScheme.onSurfaceVariant,
+                                  ),
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
                 ),
               ),
               const SizedBox(width: 12),
@@ -546,19 +603,57 @@ class _SpeedTestViewState extends ConsumerState<SpeedTestView>
         : resolvedNode == 'DIRECT'
         ? l.direct
         : resolvedNode;
-    final actual =
-        (_testing ? _state?.server : null) ?? _probe?.server ?? _state?.server;
-    final serverText =
-        _settings.server?.title ??
-        (actual == null
-            ? l.auto
-            : [
-                actual.sponsor,
-                actual.city,
-              ].where((s) => s.isNotEmpty).join(' \u00b7 '));
+    final info = (_testing ? _state : null) ?? _probe ?? _state;
+    final actual = info?.server;
+    final serverText = _settings.provider == 'speedtest' &&
+            _settings.server?.title.isNotEmpty == true
+        ? _settings.server!.title
+        : actual == null
+        ? l.auto
+        : _settings.provider == 'speedtest'
+        ? [
+            actual.sponsor,
+            actual.city,
+          ].where((s) => s.isNotEmpty).join(' \u00b7 ')
+        : [
+            actual.sponsor,
+            actual.country,
+            actual.colo,
+          ].where((s) => s.isNotEmpty).join(' \u00b7 ');
+    final chains = info?.outbound?.chains ?? const <String>[];
+    final isDirect = info == null
+        ? null
+        : (info.direct || !running || _proxy == 'DIRECT');
+    final exitChain = info == null
+        ? null
+        : chains.isNotEmpty
+        ? chains.join(' \u2192 ')
+        : (isDirect == true ? l.direct : null);
+    final rawRule = info?.outbound == null
+        ? ''
+        : [
+            info!.outbound!.rule,
+            info.outbound!.rulePayload,
+          ].where((s) => s.isNotEmpty).join(' \u00b7 ');
+    final routeRule = info == null
+        ? null
+        : !running
+        ? l.direct
+        : _proxy == 'DIRECT'
+        ? l.direct
+        : _proxy.isNotEmpty
+        ? (rawRule.isEmpty ? l.speedTestManual : rawRule)
+        : (rawRule.isEmpty ? null : rawRule);
+    final serverMeta = actual == null
+        ? null
+        : [actual.ip, actual.host].where((s) => s.isNotEmpty).join(' \u00b7 ');
     return SpeedTestConnectionCard(
       outbound: selected,
       server: serverText.isEmpty ? l.auto : serverText,
+      direct: isDirect,
+      exitChain: exitChain,
+      routeRule: routeRule,
+      serverMeta: serverMeta == null || serverMeta.isEmpty ? null : serverMeta,
       selectable: true,
       onSelect: _testing || (_proxy.isEmpty && !running)
           ? null
@@ -568,20 +663,33 @@ class _SpeedTestViewState extends ConsumerState<SpeedTestView>
 
   Widget _errorBanner(BuildContext context) {
     final l = context.appLocalizations;
+    final message = switch (_error) {
+      'rejected' => l.speedTestErrorRejected,
+      'blocked' => l.speedTestErrorBlocked,
+      'timeout' => l.speedTestErrorTimeout,
+      _ => l.speedTestErrorUnavailable,
+    };
     return Card(
       isError: true,
       radius: AppCorner.lg,
-      padding: const EdgeInsets.all(16),
-      child: Text(
-        switch (_error) {
-          'rejected' => l.speedTestErrorRejected,
-          'blocked' => l.speedTestErrorBlocked,
-          'timeout' => l.speedTestErrorTimeout,
-          _ => l.speedTestErrorUnavailable,
-        },
-        style: AppTextStyle.body
-            .of(context)
-            .copyWith(color: context.colorScheme.error),
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+      child: Row(
+        children: [
+          Expanded(
+            child: Text(
+              message,
+              style: AppTextStyle.body
+                  .of(context)
+                  .copyWith(color: context.colorScheme.error),
+            ),
+          ),
+          const SizedBox(width: 12),
+          TonalButton(
+            size: TonalButtonSize.compact,
+            label: l.retry,
+            onPressed: _probing || _testing ? null : () => unawaited(_detect()),
+          ),
+        ],
       ),
     );
   }
@@ -638,7 +746,19 @@ class _SpeedTestViewState extends ConsumerState<SpeedTestView>
               const SizedBox(height: 16),
               SpeedTestWaveform(samples: _samples),
             ],
-            ListFooter(text: l.speedTestCredit),
+            ListFooter(
+              text: switch (_settings.provider) {
+                'cloudflare' =>
+                  Localizations.localeOf(context).languageCode == 'zh'
+                      ? '测速节点由 Cloudflare (speed.cloudflare.com) 提供。'
+                      : 'Test endpoints are provided by Cloudflare.',
+                'speedtest' => l.speedTestCredit,
+                _ =>
+                  Localizations.localeOf(context).languageCode == 'zh'
+                      ? '测速节点由 Apple (mensura.cdn-apple.com) 提供。'
+                      : 'Test endpoints are provided by Apple.',
+              },
+            ),
           ],
         ),
       ),

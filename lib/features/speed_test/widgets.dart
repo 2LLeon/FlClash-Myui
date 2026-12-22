@@ -333,11 +333,19 @@ class SpeedTestConnectionCard extends StatelessWidget {
     super.key,
     required this.outbound,
     required this.server,
+    this.direct,
+    this.exitChain,
+    this.routeRule,
+    this.serverMeta,
     this.onSelect,
     this.selectable = false,
   });
   final String outbound;
   final String server;
+  final bool? direct;
+  final String? exitChain;
+  final String? routeRule;
+  final String? serverMeta;
   final VoidCallback? onSelect;
   final bool selectable;
 
@@ -438,7 +446,7 @@ class SpeedTestConnectionCard extends StatelessWidget {
       label: l.speedTestServer,
       value: server,
     );
-    return LayoutBuilder(
+    final mainRow = LayoutBuilder(
       builder: (context, constraints) => constraints.maxWidth >= 640
           ? Row(
               children: [
@@ -456,6 +464,127 @@ class SpeedTestConnectionCard extends StatelessWidget {
                 serverCard,
               ],
             ),
+    );
+    final hasDetail =
+        direct != null ||
+        (exitChain?.isNotEmpty ?? false) ||
+        (routeRule?.isNotEmpty ?? false) ||
+        (serverMeta?.isNotEmpty ?? false);
+    if (!hasDetail) return mainRow;
+    final isZh = Localizations.localeOf(context).languageCode == 'zh';
+    final isDirect = direct == true;
+    final badgeColor = isDirect
+        ? context.colorScheme.success
+        : context.colorScheme.primary;
+    final badgeText = isDirect ? l.direct : (isZh ? '代理' : 'Proxy');
+    Widget detailItem(String label, String value) {
+      return Expanded(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: AppTextStyle.caption1
+                  .of(context)
+                  .copyWith(color: context.colorScheme.onSurfaceVariant),
+            ),
+            const SizedBox(height: 3),
+            HoverTooltip(
+              message: value,
+              child: EmojiText(
+                value,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: AppTextStyle.footnote
+                    .of(context, emphasized: true)
+                    .toTabular
+                    .copyWith(color: context.colorScheme.onSurface),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        mainRow,
+        const SizedBox(height: 12),
+        Card(
+          radius: AppCorner.lg,
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  if (direct != null)
+                    DecoratedBox(
+                      decoration: ShapeDecoration(
+                        color: badgeColor.withValues(alpha: 0.14),
+                        shape: AppShape.full,
+                      ),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 9,
+                          vertical: 3,
+                        ),
+                        child: Text(
+                          badgeText,
+                          maxLines: 1,
+                          style: AppTextStyle.caption1
+                              .of(context, emphasized: true)
+                              .copyWith(color: badgeColor),
+                        ),
+                      ),
+                    ),
+                  if (serverMeta != null && serverMeta!.isNotEmpty) ...[
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: HoverTooltip(
+                        message: serverMeta!,
+                        child: Text(
+                          serverMeta!,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: AppTextStyle.caption1
+                              .of(context)
+                              .toTabular
+                              .copyWith(
+                                color: context.colorScheme.onSurfaceVariant,
+                              ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+              if ((exitChain?.isNotEmpty ?? false) ||
+                  (routeRule?.isNotEmpty ?? false)) ...[
+                const SizedBox(height: 10),
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    if (exitChain?.isNotEmpty ?? false)
+                      detailItem(isZh ? '实际出口' : l.speedTestExitNode, exitChain!),
+                    if ((exitChain?.isNotEmpty ?? false) &&
+                        (routeRule?.isNotEmpty ?? false))
+                      const SizedBox(width: 16),
+                    if (routeRule?.isNotEmpty ?? false)
+                      detailItem(l.speedTestRoute, routeRule!),
+                  ],
+                ),
+              ],
+            ],
+          ),
+        ),
+      ],
     );
   }
 }

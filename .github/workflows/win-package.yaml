@@ -61,6 +61,9 @@ jobs:
           flutter --version
           flutter pub get
 
+      - name: Quick Analyze SpeedTest
+        run: dart analyze lib/models/speed_test.dart lib/features/speed_test
+
       - name: Fetch CA certificates
         shell: bash
         run: |
